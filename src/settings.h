@@ -119,8 +119,13 @@ bad:
 static bool options(int argc, char **argv) {
     bool explicit_path = false;
     for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--version") || !strcmp(argv[i], "-V")) {
+            puts("qubiqoin-bridge " BRIDGE_VERSION);
+            exit(0);
+        }
         if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-            printf("Usage: %s [--config settings.yaml] [--node host:port] [--testnet]\n"
+            printf("qubiqoin-bridge " BRIDGE_VERSION "\n"
+                   "Usage: %s [--config PATH] [--node host:port] [--testnet] [--version]\n"
                    "       [--listen ip:port] [--poll-ms ms] [--devnet] [--no-tui]\n",
                    argv[0]);
             exit(0);
@@ -130,6 +135,9 @@ static bool options(int argc, char **argv) {
             explicit_path = true;
         }
     }
+    if (!explicit_path && access(config_path, F_OK) != 0 && errno == ENOENT &&
+        access("config.yaml", F_OK) == 0)
+        config_path = "config.yaml";
     if (!load_settings(explicit_path))
         return false;
     file_settings = settings;

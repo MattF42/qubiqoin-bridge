@@ -960,7 +960,7 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_signal);
     g_start_time = now_mono();
 
-    printf("qubiqoin-bridge starting:\n"
+    printf("qubiqoin-bridge " BRIDGE_VERSION " starting:\n"
            "  node:    http://%s:%s\n"
            "  payout:  per Stratum login\n"
            "  stratum: stratum+tcp://%s:%d\n",

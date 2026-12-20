@@ -28,7 +28,10 @@ wrong-network logins are rejected. Only expose the listener to intended miners.
 Use `node: 127.0.0.1:40334` if `qubiqoind` runs on the bridge machine.
 Otherwise use the node machine's reachable IP and configured API port.
 
-Edit `settings.yaml` in the working directory and run `./qubiqoin-bridge`.
+From the extracted release directory, edit `config.yaml` and run
+`./qubiqoin-bridge`. Source builds use `settings.yaml`, which takes precedence
+if both files exist in the working directory. Run `./qubiqoin-bridge --version`
+to check the installed version.
 Remove any old `address` key (ignored with a warning) and `--address` argument.
 Mainnet is the default; use `--testnet` for testnet or `devnet: true` for devnet.
 
@@ -42,6 +45,13 @@ to select another file. Command-line options override file values:
   --node 192.168.1.11:40334 \
   --listen 0.0.0.0:3333
 ```
+
+## Releases
+`make release` builds and tests the bridge, then packages the executable and
+sample `config.yaml` in `dist/qubiqoin-bridge-<version>-linux-<arch>.tar.gz`.
+To publish, commit the version in `VERSION` and push the matching Git tag
+(for example, `v0.0.4`). GitHub Actions publishes the Linux x86-64 archive
+on the repository's Releases page.
 
 ## Terminal dashboard
 The dashboard shows node and job status, connected workers, estimated

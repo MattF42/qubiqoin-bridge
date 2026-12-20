@@ -184,7 +184,7 @@ static void draw(void) {
     row = 0;
     double now = now_mono();
     unsigned up = (unsigned)(now - g_start_time);
-    line(36, "  QUBIQOIN  /  SOLO BRIDGE     QBQ   |   Up %02u:%02u:%02u   |   %s", up / 3600,
+    line(36, "  QUBIQOIN  /  SOLO BRIDGE  v" BRIDGE_VERSION "   |   Up %02u:%02u:%02u   |   %s", up / 3600,
          up / 60 % 60, up % 60, !strcmp(settings.value[DEVNET], "true") ? "Devnet PoW" : "Standard PoW");
     if (height < 11 || width < 40)
         line(33, "  Enlarge terminal (80 x 16 recommended)");
