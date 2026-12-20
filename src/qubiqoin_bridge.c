@@ -47,7 +47,20 @@ typedef struct {
     bool valid;
 } BridgeJob;
 
+/* All wallet membership and job rings are protected by g_clients_lock.
+ * A poller copies the address before doing I/O and checks it again on return. */
 typedef struct {
+    char address[91];
+    uint8_t commitment[32];
+    unsigned clients;
+    BridgeJob jobs[MAX_JOBS];
+    size_t head;
+} Wallet;
+
+static Wallet g_wallets[MAX_CLIENTS];
+
+typedef struct {
+    Wallet *wallet;
     int fd;
     bool active;
     bool subscribed;
@@ -67,18 +80,11 @@ static char g_node_port[16];
 static char g_listen_ip[64];
 static int  g_listen_port;
 static int  g_poll_ms;
-static char g_wallet_addr[128];
-static uint8_t g_wallet_commitment[32];
 static uint8_t g_genesis_hash[32];
 static QbqNetwork g_network = QBQ_NET_MAINNET;
 static KhParams g_pow_params;
 
-static pthread_mutex_t g_job_lock = PTHREAD_MUTEX_INITIALIZER;
-static BridgeJob g_jobs[MAX_JOBS];
-static size_t g_job_head = 0;
 static uint64_t g_next_stratum_id = 1;
-static char g_last_prev_hex[65] = "";
-static uint64_t g_last_node_job_id = 0;
 
 static pthread_mutex_t g_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static KhCache g_cache;
@@ -106,7 +112,8 @@ static double now_mono(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-static bool get_latest_job(BridgeJob *out);
+static void get_latest_job(BridgeJob *out);
+static void wake_poller(void);
 #include "dashboard.h"
 
 static int hexval(char c) {
@@ -285,7 +292,7 @@ static void ensure_cache_epoch(uint64_t epoch) {
     pthread_mutex_unlock(&g_cache_lock);
 }
 
-static bool verify_and_build_job(const char *json, size_t len, BridgeJob *out) {
+static bool verify_and_build_job(const char *json, size_t len, const uint8_t commitment[32], BridgeJob *out) {
     memset(out, 0, sizeof(*out));
     char hdr_hex[602], seed_hex[66], prev_hex[66];
     uint64_t node_job_id = 0, height = 0, epoch = 0;
@@ -308,8 +315,8 @@ static bool verify_and_build_job(const char *json, size_t len, BridgeJob *out) {
     }
 
     /* Verify header integrity & payout commitment */
-    if (memcmp(hdr_bytes + 236, g_wallet_commitment, 32u) != 0) {
-        bridge_log(stderr, "[bridge] REFUSING template: header.miner != configured wallet\n");
+    if (memcmp(hdr_bytes + 236, commitment, 32u) != 0) {
+        bridge_log(stderr, "[bridge] REFUSING template: header.miner != requesting wallet\n");
         return false;
     }
     if (read_le64(hdr_bytes + 4) != height || height == 0) {
@@ -394,43 +401,90 @@ static void format_notify(const BridgeJob *job, bool clean, char *out, size_t ca
              clean ? "true" : "false");
 }
 
-static void broadcast_job(const BridgeJob *job, bool clean) {
+static void send_job(StratumClient *c, const BridgeJob *job, bool clean) {
     char msg[1024];
+    snprintf(msg, sizeof(msg),
+             "{\"id\":null,\"method\":\"mining.set_target\",\"params\":[\"%s\"]}\n",
+             job->share_target_hex);
+    client_send_line(c, msg);
     format_notify(job, clean, msg, sizeof(msg));
+    client_send_line(c, msg);
+}
 
+static BridgeJob *latest(Wallet *w) {
+    return &w->jobs[(w->head + MAX_JOBS - 1) % MAX_JOBS];
+}
+
+/* Dashboard only. Never use a global latest job to serve a miner. */
+static void get_latest_job(BridgeJob *out) {
     pthread_mutex_lock(&g_clients_lock);
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (g_clients[i].active && g_clients[i].authorized) {
-            client_send_line(&g_clients[i], msg);
-        }
+    for (size_t i = 0; i < MAX_CLIENTS; i++) {
+        Wallet *w = &g_wallets[i];
+        if (w->clients && latest(w)->stratum_id > out->stratum_id) *out = *latest(w);
     }
     pthread_mutex_unlock(&g_clients_lock);
 }
 
-static bool lookup_job(const char *job_id_str, BridgeJob *out) {
-    bool ok = false;
-    pthread_mutex_lock(&g_job_lock);
+static bool lookup_job(Wallet *w, const char *id, BridgeJob *out) {
+    bool found = false;
+    pthread_mutex_lock(&g_clients_lock);
     for (size_t i = 0; i < MAX_JOBS; i++) {
-        if (g_jobs[i].valid && strcmp(g_jobs[i].job_id_str, job_id_str) == 0) {
-            *out = g_jobs[i];
-            ok = true;
+        if (w->jobs[i].valid && !strcmp(w->jobs[i].job_id_str, id)) {
+            *out = w->jobs[i];
+            found = true;
             break;
         }
     }
-    pthread_mutex_unlock(&g_job_lock);
-    return ok;
+    pthread_mutex_unlock(&g_clients_lock);
+    return found;
 }
 
-static bool get_latest_job(BridgeJob *out) {
-    bool ok = false;
-    pthread_mutex_lock(&g_job_lock);
-    size_t idx = (g_job_head + MAX_JOBS - 1u) % MAX_JOBS;
-    if (g_jobs[idx].valid) {
-        *out = g_jobs[idx];
-        ok = true;
+static void detach_wallet(StratumClient *c) {
+    if (c->wallet) c->wallet->clients--;
+    c->wallet = NULL;
+    c->authorized = false;
+}
+
+static Wallet *find_wallet(const char *address, const uint8_t commitment[32]) {
+    Wallet *unused = NULL;
+    for (size_t i = 0; i < MAX_CLIENTS; i++) {
+        Wallet *w = &g_wallets[i];
+        if (!w->clients) unused = w;
+        else if (!strcmp(w->address, address)) return w;
     }
-    pthread_mutex_unlock(&g_job_lock);
-    return ok;
+    /* At most MAX_CLIENTS - 1 other authorized connections exist. */
+    if (!unused) return NULL;
+    memset(unused, 0, sizeof(*unused));
+    strcpy(unused->address, address);
+    memcpy(unused->commitment, commitment, 32);
+    return unused;
+}
+
+static bool parse_login(const char *line, size_t len, char address[91],
+                        uint8_t commitment[32], char worker[64]) {
+    const char *params, *login;
+    size_t plen, n;
+    if (!jm_find_key(line, len, "params", &params, &plen) ||
+        !jm_array_get(params, plen, 0, &login, &n) || n < 3 ||
+        login[0] != '"' || login[n-1] != '"') return false;
+    login++;
+    n -= 2;
+    const char *dot = memchr(login, '.', n);
+    size_t alen = dot ? (size_t)(dot - login) : n;
+    if (!alen || alen > 90 || memchr(login, '\0', n)) return false;
+    memcpy(address, login, alen);
+    address[alen] = '\0';
+    QbqNetwork net;
+    if (!qbq_address_decode(address, &net, commitment) || net != g_network) return false;
+    for (size_t i = 0; i < alen; i++) address[i] = (char)tolower((unsigned char)address[i]);
+    if (dot && n > alen + 1) {
+        size_t count = n - alen - 1;
+        if (count > 63) count = 63;
+        memcpy(worker, dot + 1, count);
+        worker[count] = '\0';
+        printable(worker);
+    } else strcpy(worker, "worker");
+    return true;
 }
 
 static bool parse_nonce_str(const char *s, uint16_t en1, uint64_t *nonce_out) {
@@ -474,52 +528,48 @@ static void handle_stratum_line(StratumClient *c, const char *line, size_t len) 
     }
 
     if (strcmp(method, "mining.authorize") == 0) {
+        char address[91], worker[64];
+        uint8_t commitment[32];
+        bool valid = parse_login(line, len, address, commitment, worker);
         pthread_mutex_lock(&g_clients_lock);
-        const char *p_vs = NULL; size_t p_vl = 0;
-        const char *e0 = NULL; size_t e0l = 0;
-        c->worker[0] = '\0';
-        if (jm_find_key(line, len, "params", &p_vs, &p_vl) &&
-            jm_array_get(p_vs, p_vl, 0, &e0, &e0l) &&
-            e0l >= 2 && e0[0] == '"' && e0[e0l - 1] == '"') {
-            /* A QBQ address alone is longer than the worker display buffer. */
-            const char *name = e0 + 1;
-            const char *end = e0 + e0l - 1;
-            if (end - name >= 4 && !strncasecmp(name, "qbq1", 4)) {
-                const char *dot = memchr(name, '.', end - name);
-                name = dot ? dot + 1 : end;
+        if (!valid || !c->wallet || strcmp(c->wallet->address, address)) {
+            detach_wallet(c);
+            if (valid) c->wallet = find_wallet(address, commitment);
+            if (c->wallet) {
+                c->wallet->clients++;
+                c->since = now_mono();
+                c->last = c->work = 0;
+                c->accepted = c->stale = c->invalid = c->blocks = 0;
             }
-            size_t n = (size_t)(end - name);
-            if (n >= sizeof(c->worker)) n = sizeof(c->worker) - 1;
-            memcpy(c->worker, name, n);
-            c->worker[n] = '\0';
-            printable(c->worker);
         }
-        if (!c->worker[0]) snprintf(c->worker, sizeof(c->worker), "worker");
-        if (!c->authorized) c->since = now_mono();
+        if (!c->wallet) {
+            pthread_mutex_unlock(&g_clients_lock);
+            snprintf(reply, sizeof(reply),
+                     "{\"id\":%s,\"result\":false,\"error\":[24,\"Invalid payout address or network\",null]}\n", id_raw);
+            client_send_line(c, reply);
+            return;
+        }
+        strcpy(c->worker, worker);
         c->authorized = true;
-        pthread_mutex_unlock(&g_clients_lock);
-        bridge_log(stdout, "[stratum] Authorized %s (%s) en1=%04x\n", c->worker, c->peer, c->extranonce1);
-        fflush(stdout);
-
         snprintf(reply, sizeof(reply), "{\"id\":%s,\"result\":true,\"error\":null}\n", id_raw);
         client_send_line(c, reply);
-
-        BridgeJob job;
-        if (get_latest_job(&job)) {
-            char tgt_msg[256];
-            snprintf(tgt_msg, sizeof(tgt_msg),
-                     "{\"id\":null,\"method\":\"mining.set_target\",\"params\":[\"%s\"]}\n",
-                     job.share_target_hex);
-            client_send_line(c, tgt_msg);
-
-            char notify[1024];
-            format_notify(&job, true, notify, sizeof(notify));
-            client_send_line(c, notify);
-        }
+        BridgeJob *job = latest(c->wallet);
+        bool pending = !job->valid;
+        if (!pending) send_job(c, job, true);
+        pthread_mutex_unlock(&g_clients_lock);
+        if (pending) wake_poller();
+        bridge_log(stdout, "[stratum] Authorized %s (%s) en1=%04x\n", c->worker, c->peer, c->extranonce1);
+        fflush(stdout);
         return;
     }
 
     if (strcmp(method, "mining.submit") == 0) {
+        if (!c->authorized) {
+            snprintf(reply, sizeof(reply),
+                     "{\"id\":%s,\"result\":false,\"error\":[24,\"Unauthorized worker\",null]}\n", id_raw);
+            client_send_line(c, reply);
+            return;
+        }
         const char *p_vs = NULL; size_t p_vl = 0;
         const char *e1 = NULL, *e2 = NULL; size_t e1l = 0, e2l = 0;
         char job_id_str[32], nonce_hex[32];
@@ -547,7 +597,7 @@ static void handle_stratum_line(StratumClient *c, const char *line, size_t len) 
         }
 
         BridgeJob job;
-        if (!lookup_job(job_id_str, &job)) {
+        if (!lookup_job(c->wallet, job_id_str, &job)) {
             atomic_fetch_add(&g_shares_stale, 1);
             pthread_mutex_lock(&g_clients_lock);
             c->stale++;
@@ -682,6 +732,7 @@ static void *client_thread(void *arg) {
     pthread_mutex_lock(&g_clients_lock);
     pthread_mutex_lock(&c->send_lock);
     close(c->fd);
+    detach_wallet(c);
     c->fd = -1;
     c->active = false;
     pthread_mutex_unlock(&c->send_lock);
@@ -794,52 +845,66 @@ static void *ws_watcher_thread(void *arg) {
     return NULL;
 }
 
+static bool poll_wallet(Wallet *w, char *resp) {
+    char address[91], body[128];
+    uint8_t commitment[32];
+    pthread_mutex_lock(&g_clients_lock);
+    if (!w->clients) {
+        pthread_mutex_unlock(&g_clients_lock);
+        return true;
+    }
+    strcpy(address, w->address);
+    memcpy(commitment, w->commitment, sizeof(commitment));
+    pthread_mutex_unlock(&g_clients_lock);
+
+    snprintf(body, sizeof(body), "{\"address\":\"%s\"}", address);
+    size_t len = 0;
+    int status = http_request("POST", "/v1/mining/template", body, resp, HTTP_BUF_SZ, &len);
+    if (status < 200 || status >= 300) {
+        bridge_log(stderr, "[bridge] Template fetch failed (HTTP %d)\n", status);
+        return false;
+    }
+    BridgeJob job;
+    if (!verify_and_build_job(resp, len, commitment, &job)) return false;
+    ensure_cache_epoch(job.epoch);
+
+    pthread_mutex_lock(&g_clients_lock);
+    /* A disconnect or reauthorization can recycle this slot during the POST. */
+    if (w->clients && !strcmp(address, w->address)) {
+        BridgeJob *prev = latest(w);
+        bool clean = !prev->valid || strcmp(job.prev_hex, prev->prev_hex);
+        if (clean || job.node_job_id != prev->node_job_id || strcmp(job.pow_hash_hex, prev->pow_hash_hex)) {
+            job.stratum_id = g_next_stratum_id++;
+            snprintf(job.job_id_str, sizeof(job.job_id_str), "%llx", (unsigned long long)job.stratum_id);
+            w->jobs[w->head] = job;
+            w->head = (w->head + 1) % MAX_JOBS;
+            if (clean) {
+                bridge_log(stdout, "[template] New tip height=%llu epoch=%llu diff=%llu share_diff=%llu\n",
+                           (unsigned long long)job.height, (unsigned long long)job.epoch,
+                           (unsigned long long)job.diff_lo, (unsigned long long)job.share_diff_lo);
+                fflush(stdout);
+            }
+            for (size_t i = 0; i < MAX_CLIENTS; i++) {
+                StratumClient *c = &g_clients[i];
+                if (c->wallet == w) send_job(c, &job, clean);
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_clients_lock);
+    return true;
+}
+
 static void *poller_thread(void *arg) {
     (void)arg;
-    char req_body[256];
-    snprintf(req_body, sizeof(req_body), "{\"address\":\"%s\"}", g_wallet_addr);
-    char *resp = (char *)malloc(HTTP_BUF_SZ);
+    char *resp = malloc(HTTP_BUF_SZ);
     if (!resp) return NULL;
-
     double last_stats = now_mono();
     while (!g_stop) {
-        size_t rlen = 0;
-        int status = http_request("POST", "/v1/mining/template", req_body, resp, HTTP_BUF_SZ, &rlen);
-        if (status >= 200 && status < 300) {
-            BridgeJob job;
-            if (verify_and_build_job(resp, rlen, &job)) {
-                atomic_store(&node_state, 1);
-                ensure_cache_epoch(job.epoch);
-                bool is_new = (job.node_job_id != g_last_node_job_id);
-                bool clean = (strcmp(job.prev_hex, g_last_prev_hex) != 0);
-                if (is_new || clean) {
-                    pthread_mutex_lock(&g_job_lock);
-                    job.stratum_id = g_next_stratum_id++;
-                    snprintf(job.job_id_str, sizeof(job.job_id_str), "%llx", (unsigned long long)job.stratum_id);
-                    g_jobs[g_job_head] = job;
-                    g_job_head = (g_job_head + 1u) % MAX_JOBS;
-                    g_last_node_job_id = job.node_job_id;
-                    memcpy(g_last_prev_hex, job.prev_hex, 65u);
-                    pthread_mutex_unlock(&g_job_lock);
-
-                    if (clean) {
-                        bridge_log(stdout, "[template] New tip height=%llu epoch=%llu diff=%llu share_diff=%llu\n",
-                               (unsigned long long)job.height,
-                               (unsigned long long)job.epoch,
-                               (unsigned long long)job.diff_lo,
-                               (unsigned long long)job.share_diff_lo);
-                        fflush(stdout);
-                    }
-                    broadcast_job(&job, clean);
-                }
-            } else {
-                atomic_store(&node_state, -1);
-            }
-        } else {
-            atomic_store(&node_state, -1);
-            bridge_log(stderr, "[bridge] Template fetch failed (HTTP %d)\n", status);
+        bool ok = true;
+        for (size_t i = 0; i < MAX_CLIENTS && !g_stop; i++) {
+            if (!poll_wallet(&g_wallets[i], resp)) ok = false;
         }
-
+        atomic_store(&node_state, ok ? 1 : -1);
         double tnow = now_mono();
         if (!tui && tnow - last_stats >= 15.0) {
             BridgeJob cur = {0};
@@ -886,15 +951,9 @@ static void *poller_thread(void *arg) {
 int main(int argc, char **argv) {
     if (!options(argc, argv)) return 2;
 
-    if (!qbq_address_decode(g_wallet_addr, &g_network, g_wallet_commitment)) {
-        fprintf(stderr, "Set a valid QBQ payout address in %s or with --address\n", config_path);
-        return 1;
-    }
     qbq_network_genesis(g_network, g_genesis_hash);
     if (!strcmp(g_node_host, "192.168.1.11"))
         fprintf(stderr, "%s\n", NODE_WARNING);
-    if (!strcasecmp(g_wallet_addr, DEFAULT_ADDRESS))
-        fprintf(stderr, "%s\n", PAYOUT_WARNING);
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
@@ -903,9 +962,9 @@ int main(int argc, char **argv) {
 
     printf("qubiqoin-bridge starting:\n"
            "  node:    http://%s:%s\n"
-           "  wallet:  %s\n"
+           "  payout:  per Stratum login\n"
            "  stratum: stratum+tcp://%s:%d\n",
-           g_node_host, g_node_port, g_wallet_addr, g_listen_ip, g_listen_port);
+           g_node_host, g_node_port, g_listen_ip, g_listen_port);
     fflush(stdout);
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -956,6 +1015,8 @@ int main(int argc, char **argv) {
             break;
         }
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        struct timeval send_tv = { 2, 0 };
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &send_tv, sizeof(send_tv));
         struct timeval tv = { 60, 0 };
         setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 

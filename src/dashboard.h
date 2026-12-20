@@ -98,8 +98,6 @@ static void show_log(void) {
 static void show_home(double now) {
     if (!strcmp(g_node_host, "192.168.1.11"))
         line(33, "  %s", NODE_WARNING);
-    if (!strcasecmp(g_wallet_addr, DEFAULT_ADDRESS))
-        line(31, "  %s", PAYOUT_WARNING);
     BridgeJob job = {0};
     get_latest_job(&job);
     int state = atomic_load(&node_state);
@@ -107,11 +105,10 @@ static void show_home(double now) {
          : state < 0 ? 31
                      : 33,
          "  Node     %s   %s", settings.value[NODE],
-         state > 0   ? "Template verified"
+         state > 0   ? (job.valid ? "Template verified" : "Waiting for work")
          : state < 0 ? "Template unavailable"
                      : "Connecting...");
-    line(0, "  Stratum  %s    Payout  %.12s...%s", settings.value[LISTEN], g_wallet_addr,
-         g_wallet_addr + strlen(g_wallet_addr) - 8);
+    line(0, "  Stratum  %s    Payout  per worker wallet", settings.value[LISTEN]);
     line(0, "  Height   %" PRIu64 "   Epoch  %" PRIu64 "   Diff  %" PRIu64 "   Share diff  %" PRIu64,
          job.height, job.epoch, job.diff_lo, job.share_diff_lo);
     line(36, "  %.3f MH/s   Accepted %ju   Stale %ju   Invalid %ju   Blocks %ju",
@@ -130,7 +127,21 @@ static void show_home(double now) {
         scroll = total - room;
     if (scroll < 0)
         scroll = 0;
-    line(36, "  Workers (%d)          MH/s   Accepted   Stale  Invalid  Blocks  Last share", total);
+    /* Reserve space for both identities before adding optional statistics. */
+    bool compact = width < 72;
+    int names = width - (compact ? 11 : 43);
+    int worker_cols = names < 34 ? 12 : 17;
+    int wallet_cols = names - worker_cols;
+    int address_len = g_network == QBQ_NET_MAINNET ? 63 : 64;
+    if (wallet_cols > address_len) {
+        worker_cols = names - address_len;
+        if (worker_cols > 63) worker_cols = 63;
+        wallet_cols = address_len;
+    }
+    char heading[24];
+    snprintf(heading, sizeof heading, "Worker (%d)", total);
+    line(36, "  %-*s %-*s %7s%s", worker_cols, heading, wallet_cols, "Wallet", "MH/s",
+         compact ? "" : "     OK Stale   Bad   Blk   Last");
     int skip = scroll;
     for (int i = 0; i < MAX_CLIENTS && room > 0; i++) {
         StratumClient *c = &g_clients[i];
@@ -140,9 +151,20 @@ static void show_home(double now) {
         if (c->last)
             snprintf(age, sizeof age, "%.0fs", now - c->last);
         int color = c->invalid ? 31 : now - (c->last ? c->last : c->since) > 120 ? 33 : 32;
-        line(color, "  %-17.17s %7.3f %10u %7u %8u %7u %11s", c->worker,
-             c->work / 1e6 / (now > c->since ? now - c->since : 1), c->accepted, c->stale, c->invalid,
-             c->blocks, age);
+        const char *address = c->wallet->address;
+        int len = (int)strlen(address);
+        char wallet[91], stats[96] = "";
+        if (len > wallet_cols) {
+            int suffix = (wallet_cols - 3) / 2;
+            snprintf(wallet, sizeof wallet, "%.*s...%s", wallet_cols - 3 - suffix,
+                     address, address + len - suffix);
+            address = wallet;
+        }
+        if (!compact)
+            snprintf(stats, sizeof stats, " %6u %5u %5u %5u %6s",
+                     c->accepted, c->stale, c->invalid, c->blocks, age);
+        line(color, "  %-*.*s %-*s %7.3f%s", worker_cols, worker_cols, c->worker,
+             wallet_cols, address, c->work / 1e6 / (now > c->since ? now - c->since : 1), stats);
         room--;
     }
     pthread_mutex_unlock(&g_clients_lock);
@@ -173,13 +195,13 @@ static void draw(void) {
         show_log();
     } else {
         const char *help[] = {
-            "qubiqoind API host:port", "Your QBQ payout address", "Stratum IPv4:port for workers",
+            "qubiqoind API host:port", "Stratum IPv4:port for workers",
             "Fallback template interval in milliseconds", "Use devnet KryptoHash parameters"};
         line(36, "  Settings  /  %s  (restart to apply)", config_path);
         for (int i = 0; i < NKEYS; i++)
             line(i == selected ? 36 : 0, " %c %-8s %s", i == selected ? '>' : ' ', keys[i],
                  file_settings.value[i]);
-        line(selected == ADDRESS ? 31 : 33, "  %s", help[selected]);
+        line(33, "  %s", help[selected]);
         if (editing)
             line(32, "  > %s_", input);
         else

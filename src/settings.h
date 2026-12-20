@@ -2,15 +2,13 @@
 #include <strings.h>
 
 static const char *config_path = "settings.yaml";
-static const char *keys[] = {"node", "address", "listen", "poll_ms", "devnet"};
-enum { NODE, ADDRESS, LISTEN, INTERVAL, DEVNET, NKEYS };
+static const char *keys[] = {"node", "listen", "poll_ms", "devnet"};
+enum { NODE, LISTEN, INTERVAL, DEVNET, NKEYS };
 typedef struct {
     char value[NKEYS][280];
 } Settings;
-#define DEFAULT_ADDRESS "qbq1q0lf6dn3yfn6grwvygf28cfv9a8evf2uzr4sj7fedtd9nrz4qgaes2t5uu7"
-#define PAYOUT_WARNING "WARNING: Change the default payout address to your own before mining!"
 #define NODE_WARNING "WARNING: Set node to your qubiqoind IP (127.0.0.1 if local)."
-static Settings settings = {.value = {"192.168.1.11:40334", DEFAULT_ADDRESS, "0.0.0.0:3333", "4000", "false"}};
+static Settings settings = {.value = {"192.168.1.11:40334", "0.0.0.0:3333", "4000", "false"}};
 static Settings file_settings;
 
 static bool number(const char *v, long max) {
@@ -41,11 +39,6 @@ static bool set_value(Settings *s, int key, const char *v) {
                 return false;
         struct in_addr ip;
         if (key == LISTEN && inet_pton(AF_INET, host, &ip) != 1)
-            return false;
-    } else if (key == ADDRESS) {
-        QbqNetwork net;
-        uint8_t commitment[32];
-        if (strlen(v) >= sizeof(g_wallet_addr) || (*v && !qbq_address_decode(v, &net, commitment)))
             return false;
     } else if (key == INTERVAL) {
         if (!number(v, 2147483647))
@@ -102,6 +95,10 @@ static bool load_settings(bool required) {
             v[len - 1] = 0;
             v++;
         }
+        if (!strcmp(k, "address")) {
+            fprintf(stderr, "%s:%u: ignoring obsolete address; payouts use Stratum logins\n", config_path, n);
+            continue;
+        }
         int i = 0;
         while (i < NKEYS && strcmp(k, keys[i]))
             i++;
@@ -123,7 +120,7 @@ static bool options(int argc, char **argv) {
     bool explicit_path = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-            printf("Usage: %s [--config settings.yaml] [--node host:port] [--address qbq1...]\n"
+            printf("Usage: %s [--config settings.yaml] [--node host:port] [--testnet]\n"
                    "       [--listen ip:port] [--poll-ms ms] [--devnet] [--no-tui]\n",
                    argv[0]);
             exit(0);
@@ -145,11 +142,15 @@ static bool options(int argc, char **argv) {
             tui_disabled = true;
             continue;
         }
+        if (!strcmp(argv[i], "--testnet")) {
+            g_network = QBQ_NET_TESTNET;
+            continue;
+        }
         if (!strcmp(argv[i], "--devnet")) {
             set_value(&settings, DEVNET, "true");
             continue;
         }
-        const char *flags[] = {"--node", "--address", "--listen", "--poll-ms"};
+        const char *flags[] = {"--node", "--listen", "--poll-ms"};
         int k = 0;
         while (k < DEVNET && strcmp(argv[i], flags[k]))
             k++;
@@ -162,7 +163,13 @@ static bool options(int argc, char **argv) {
     char (*v)[280] = settings.value;
     sscanf(v[NODE], "%255[^:]:%15s", g_node_host, g_node_port);
     sscanf(v[LISTEN], "%63[^:]:%d", g_listen_ip, &g_listen_port);
-    strcpy(g_wallet_addr, v[ADDRESS]);
+    if (!strcmp(v[DEVNET], "true")) {
+        if (g_network == QBQ_NET_TESTNET) {
+            fprintf(stderr, "Cannot combine testnet and devnet\n");
+            return false;
+        }
+        g_network = QBQ_NET_DEVNET;
+    }
     g_poll_ms = atoi(v[INTERVAL]);
     g_pow_params = !strcmp(v[DEVNET], "true") ? KH_PARAMS_DEVNET : KH_PARAMS_STANDARD;
     return true;
@@ -182,8 +189,6 @@ static bool save_settings(void) {
         return false;
     }
     fprintf(f, "# %s\n", NODE_WARNING);
-    if (!strcasecmp(file_settings.value[ADDRESS], DEFAULT_ADDRESS))
-        fprintf(f, "# %s\n", PAYOUT_WARNING);
     for (int i = 0; i < NKEYS; i++)
         fprintf(f, "%s: %s\n", keys[i], *file_settings.value[i] ? file_settings.value[i] : "\"\"");
     bool ok = !ferror(f);
