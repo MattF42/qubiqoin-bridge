@@ -4,8 +4,8 @@ LDFLAGS ?= -pthread
 
 all: qubiqoin-bridge test_bridge
 
-qubiqoin-bridge: src/qubiqoin_bridge.c src/kh_ref.c src/qbq_addr.c
-	$(CC) $(CFLAGS) -Isrc $^ -o $@ $(LDFLAGS)
+qubiqoin-bridge: src/dashboard.h src/settings.h src/qubiqoin_bridge.c src/kh_ref.c src/qbq_addr.c
+	$(CC) $(CFLAGS) -Isrc $(filter %.c,$^) -o $@ $(LDFLAGS)
 
 test_bridge: tests/test_bridge.c src/kh_ref.c src/qbq_addr.c
 	$(CC) $(CFLAGS) -Isrc $^ -o $@ $(LDFLAGS)

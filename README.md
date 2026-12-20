@@ -15,12 +15,39 @@ make
 ```
 
 ## Run
+**WARNING: Change the default payout address before mining.** If you use
+the supplied address, rewards go to that wallet.
+
+**Change the node IP too.** `192.168.1.11` is an example LAN address.
+Use `node: 127.0.0.1:40334` if `qubiqoind` runs on the bridge machine.
+Otherwise use the node machine's reachable IP and configured API port.
+
+Edit `settings.yaml` in the working directory. Set `address` to **your own QBQ
+payout address** and `node` to your qubiqoind API endpoint, then run
+`./qubiqoin-bridge`. There is no bridge developer fee.
+
+The file supports five flat YAML keys: `node` (host:port), `address`,
+`listen` (IPv4:port), `poll_ms` (positive milliseconds) and `devnet`
+(`true` or `false`, for devnet KryptoHash parameters). Use `--config PATH`
+to select another file. Command-line options override file values:
+
 ```sh
 ./qubiqoin-bridge \
   --node 192.168.1.11:40334 \
-  --address qbq1q0lf6dn3yfn6grwvygf28cfv9a8evf2uzr4sj7fedtd9nrz4qgaes2t5uu7 \
+  --address "$QBQ_ADDRESS" \
   --listen 0.0.0.0:3333
 ```
+
+## Terminal dashboard
+The dashboard shows node and job status, connected workers, estimated
+hashrates, share counts, blocks and recent events. Use **L** for the log,
+arrow keys to scroll, **Esc** for home and **Q**, **Y** to quit.
+
+Press **S** to view file settings, **Up/Down** to select, **Enter** to
+replace a value or toggle devnet, and **W** to rewrite the five settings.
+Restart to apply changes. Command-line overrides are never saved.
+Set `NO_COLOR=1` to disable colors. Use `--no-tui` for plain logs, which
+are also automatic when input or output is redirected.
 
 ## Stratum Protocol
 - `mining.subscribe` -> `[[["mining.notify", "<id>"]], "<extranonce1_4hex>", 6]`

@@ -54,18 +54,20 @@ typedef struct {
     bool authorized;
     uint16_t extranonce1;
     char worker[64];
+    unsigned accepted, stale, invalid, blocks;
+    double since, last, work;
     char peer[64];
     pthread_mutex_t send_lock;
 } StratumClient;
 
 static volatile sig_atomic_t g_stop = 0;
 
-static char g_node_host[256] = "192.168.1.11";
-static char g_node_port[16]  = "40334";
-static char g_listen_ip[64]  = "0.0.0.0";
-static int  g_listen_port    = 3333;
-static int  g_poll_ms        = 4000;
-static char g_wallet_addr[128] = "qbq1q0lf6dn3yfn6grwvygf28cfv9a8evf2uzr4sj7fedtd9nrz4qgaes2t5uu7";
+static char g_node_host[256];
+static char g_node_port[16];
+static char g_listen_ip[64];
+static int  g_listen_port;
+static int  g_poll_ms;
+static char g_wallet_addr[128];
 static uint8_t g_wallet_commitment[32];
 static uint8_t g_genesis_hash[32];
 static QbqNetwork g_network = QBQ_NET_MAINNET;
@@ -103,6 +105,9 @@ static double now_mono(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
+
+static bool get_latest_job(BridgeJob *out);
+#include "dashboard.h"
 
 static int hexval(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -273,7 +278,7 @@ static void ensure_cache_epoch(uint64_t epoch) {
         kh_cache_init(&g_cache, &g_pow_params, g_genesis_hash, epoch);
         g_cache_epoch = epoch;
         g_cache_ready = true;
-        printf("[bridge] Built KryptoHash epoch %llu cache in %.3f s\n",
+        bridge_log(stdout, "[bridge] Built KryptoHash epoch %llu cache in %.3f s\n",
                (unsigned long long)epoch, now_mono() - t0);
         fflush(stdout);
     }
@@ -304,31 +309,31 @@ static bool verify_and_build_job(const char *json, size_t len, BridgeJob *out) {
 
     /* Verify header integrity & payout commitment */
     if (memcmp(hdr_bytes + 236, g_wallet_commitment, 32u) != 0) {
-        fprintf(stderr, "[bridge] REFUSING template: header.miner != configured wallet\n");
+        bridge_log(stderr, "[bridge] REFUSING template: header.miner != configured wallet\n");
         return false;
     }
     if (read_le64(hdr_bytes + 4) != height || height == 0) {
-        fprintf(stderr, "[bridge] REFUSING template: height mismatch\n");
+        bridge_log(stderr, "[bridge] REFUSING template: height mismatch\n");
         return false;
     }
     if (read_le64(hdr_bytes + 292) != 0ULL) {
-        fprintf(stderr, "[bridge] REFUSING template: non-zero initial nonce\n");
+        bridge_log(stderr, "[bridge] REFUSING template: non-zero initial nonce\n");
         return false;
     }
     if (read_le64(hdr_bytes + 276) != d_lo || read_le64(hdr_bytes + 284) != d_hi ||
         (d_lo == 0 && d_hi == 0)) {
-        fprintf(stderr, "[bridge] REFUSING template: difficulty mismatch\n");
+        bridge_log(stderr, "[bridge] REFUSING template: difficulty mismatch\n");
         return false;
     }
     if (kh_epoch_of(height) != epoch) {
-        fprintf(stderr, "[bridge] REFUSING template: epoch mismatch\n");
+        bridge_log(stderr, "[bridge] REFUSING template: epoch mismatch\n");
         return false;
     }
 
     uint8_t exp_seed[32];
     kh_epoch_seed(g_genesis_hash, epoch, exp_seed);
     if (memcmp(seed_bytes, exp_seed, 32u) != 0) {
-        fprintf(stderr, "[bridge] REFUSING template: epoch_seed mismatch (wrong network/chain)\n");
+        bridge_log(stderr, "[bridge] REFUSING template: epoch_seed mismatch (wrong network/chain)\n");
         return false;
     }
 
@@ -337,7 +342,7 @@ static bool verify_and_build_job(const char *json, size_t len, BridgeJob *out) {
     if (exp_sd == 0) exp_sd = 1;
     __uint128_t got_sd = ((__uint128_t)sd_hi << 64) | (__uint128_t)sd_lo;
     if (got_sd != exp_sd) {
-        fprintf(stderr, "[bridge] REFUSING template: share_difficulty mismatch\n");
+        bridge_log(stderr, "[bridge] REFUSING template: share_difficulty mismatch\n");
         return false;
     }
 
@@ -469,6 +474,7 @@ static void handle_stratum_line(StratumClient *c, const char *line, size_t len) 
     }
 
     if (strcmp(method, "mining.authorize") == 0) {
+        pthread_mutex_lock(&g_clients_lock);
         const char *p_vs = NULL; size_t p_vl = 0;
         const char *e0 = NULL; size_t e0l = 0;
         if (jm_find_key(line, len, "params", &p_vs, &p_vl) &&
@@ -476,8 +482,10 @@ static void handle_stratum_line(StratumClient *c, const char *line, size_t len) 
             jm_elem_str(e0, e0l, c->worker, sizeof(c->worker));
         }
         if (!c->worker[0]) snprintf(c->worker, sizeof(c->worker), "worker");
+        if (!c->authorized) c->since = now_mono();
         c->authorized = true;
-        printf("[stratum] Authorized %s (%s) en1=%04x\n", c->worker, c->peer, c->extranonce1);
+        pthread_mutex_unlock(&g_clients_lock);
+        bridge_log(stdout, "[stratum] Authorized %s (%s) en1=%04x\n", c->worker, c->peer, c->extranonce1);
         fflush(stdout);
 
         snprintf(reply, sizeof(reply), "{\"id\":%s,\"result\":true,\"error\":null}\n", id_raw);
@@ -516,6 +524,9 @@ static void handle_stratum_line(StratumClient *c, const char *line, size_t len) 
         uint64_t nonce = 0;
         if (!parse_nonce_str(nonce_hex, c->extranonce1, &nonce)) {
             atomic_fetch_add(&g_shares_rejected, 1);
+            pthread_mutex_lock(&g_clients_lock);
+            c->invalid++;
+            pthread_mutex_unlock(&g_clients_lock);
             snprintf(reply, sizeof(reply),
                      "{\"id\":%s,\"result\":false,\"error\":[20,\"Malformed nonce hex\",null]}\n", id_raw);
             client_send_line(c, reply);
@@ -525,6 +536,9 @@ static void handle_stratum_line(StratumClient *c, const char *line, size_t len) 
         BridgeJob job;
         if (!lookup_job(job_id_str, &job)) {
             atomic_fetch_add(&g_shares_stale, 1);
+            pthread_mutex_lock(&g_clients_lock);
+            c->stale++;
+            pthread_mutex_unlock(&g_clients_lock);
             snprintf(reply, sizeof(reply),
                      "{\"id\":%s,\"result\":false,\"error\":[21,\"Stale/unknown job\",null]}\n", id_raw);
             client_send_line(c, reply);
@@ -542,6 +556,9 @@ static void handle_stratum_line(StratumClient *c, const char *line, size_t len) 
 
         if (!cache_ok || !kh_hash_le_target(hash, job.share_target)) {
             atomic_fetch_add(&g_shares_rejected, 1);
+            pthread_mutex_lock(&g_clients_lock);
+            c->invalid++;
+            pthread_mutex_unlock(&g_clients_lock);
             snprintf(reply, sizeof(reply),
                      "{\"id\":%s,\"result\":false,\"error\":[23,\"Low difficulty / invalid share\",null]}\n", id_raw);
             client_send_line(c, reply);
@@ -555,7 +572,7 @@ static void handle_stratum_line(StratumClient *c, const char *line, size_t len) 
                  (unsigned long long)job.node_job_id,
                  (unsigned long long)nonce);
 
-        char *resp = (char *)malloc(8192);
+        char *resp = (char *)calloc(8192, 1);
         if (!resp) return;
         int status = -1;
         for (int attempt = 0; attempt < 3; attempt++) {
@@ -576,9 +593,15 @@ static void handle_stratum_line(StratumClient *c, const char *line, size_t len) 
             jm_get_str(resp, strlen(resp), "kind", kind, sizeof(kind));
         }
         if (accepted) {
+            pthread_mutex_lock(&g_clients_lock);
+            c->last = now_mono();
+            c->work += job.share_diff_lo;
+            if (strcmp(kind, "block") == 0 || is_block_cand) c->blocks++;
+            else c->accepted++;
+            pthread_mutex_unlock(&g_clients_lock);
             if (strcmp(kind, "block") == 0 || is_block_cand) {
                 atomic_fetch_add(&g_blocks_accepted, 1);
-                printf("[BLOCK] ACCEPTED by node! worker=%s height=%llu nonce=%llu\n",
+                bridge_log(stdout, "[BLOCK] ACCEPTED by node! worker=%s height=%llu nonce=%llu\n",
                        c->worker, (unsigned long long)job.height, (unsigned long long)nonce);
             } else {
                 atomic_fetch_add(&g_shares_accepted, 1);
@@ -588,13 +611,19 @@ static void handle_stratum_line(StratumClient *c, const char *line, size_t len) 
         } else {
             char reason[256] = "rejected";
             jm_get_str(resp, strlen(resp), "reason", reason, sizeof(reason));
-            fprintf(stderr, "[node] Submit rejected (HTTP %d): %s\n", status, resp);
+            bridge_log(stderr, "[node] Submit rejected (HTTP %d): %s\n", status, resp);
             if (status == 404 || status == 409 || strstr(reason, "stale") != NULL) {
                 atomic_fetch_add(&g_shares_stale, 1);
+                pthread_mutex_lock(&g_clients_lock);
+                c->stale++;
+                pthread_mutex_unlock(&g_clients_lock);
                 snprintf(reply, sizeof(reply),
                          "{\"id\":%s,\"result\":false,\"error\":[21,\"%s\",null]}\n", id_raw, reason);
             } else {
                 atomic_fetch_add(&g_shares_rejected, 1);
+                pthread_mutex_lock(&g_clients_lock);
+                c->invalid++;
+                pthread_mutex_unlock(&g_clients_lock);
                 snprintf(reply, sizeof(reply),
                          "{\"id\":%s,\"result\":false,\"error\":[20,\"%s\",null]}\n", id_raw, reason);
             }
@@ -607,13 +636,8 @@ static void handle_stratum_line(StratumClient *c, const char *line, size_t len) 
 static void *client_thread(void *arg) {
     StratumClient *c = (StratumClient *)arg;
     char *buf = (char *)malloc(LINE_BUF_SZ);
-    if (!buf) {
-        close(c->fd);
-        c->active = false;
-        return NULL;
-    }
     size_t pos = 0;
-    while (!g_stop) {
+    while (buf && !g_stop) {
         ssize_t n = recv(c->fd, buf + pos, LINE_BUF_SZ - 1 - pos, 0);
         if (n < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
@@ -640,13 +664,16 @@ static void *client_thread(void *arg) {
         if (pos + 1 >= LINE_BUF_SZ) break;
     }
     free(buf);
-    printf("[stratum] Disconnected %s (%s)\n", c->worker[0] ? c->worker : "client", c->peer);
+    bridge_log(stdout, "[stratum] Disconnected %s (%s)\n", c->worker[0] ? c->worker : "client", c->peer);
     fflush(stdout);
+    pthread_mutex_lock(&g_clients_lock);
     pthread_mutex_lock(&c->send_lock);
     close(c->fd);
     c->fd = -1;
     c->active = false;
     pthread_mutex_unlock(&c->send_lock);
+    pthread_mutex_destroy(&c->send_lock);
+    pthread_mutex_unlock(&g_clients_lock);
     return NULL;
 }
 
@@ -702,7 +729,7 @@ static void *ws_watcher_thread(void *arg) {
             sleep(2);
             continue;
         }
-        printf("[ws] Connected to ws://%s:%s/v1/ws\n", g_node_host, g_node_port);
+        bridge_log(stdout, "[ws] Connected to ws://%s:%s/v1/ws\n", g_node_host, g_node_port);
         fflush(stdout);
 
         struct timeval tv = { 30, 0 };
@@ -768,6 +795,7 @@ static void *poller_thread(void *arg) {
         if (status >= 200 && status < 300) {
             BridgeJob job;
             if (verify_and_build_job(resp, rlen, &job)) {
+                atomic_store(&node_state, 1);
                 ensure_cache_epoch(job.epoch);
                 bool is_new = (job.node_job_id != g_last_node_job_id);
                 bool clean = (strcmp(job.prev_hex, g_last_prev_hex) != 0);
@@ -782,7 +810,7 @@ static void *poller_thread(void *arg) {
                     pthread_mutex_unlock(&g_job_lock);
 
                     if (clean) {
-                        printf("[template] New tip height=%llu epoch=%llu diff=%llu share_diff=%llu\n",
+                        bridge_log(stdout, "[template] New tip height=%llu epoch=%llu diff=%llu share_diff=%llu\n",
                                (unsigned long long)job.height,
                                (unsigned long long)job.epoch,
                                (unsigned long long)job.diff_lo,
@@ -791,13 +819,16 @@ static void *poller_thread(void *arg) {
                     }
                     broadcast_job(&job, clean);
                 }
+            } else {
+                atomic_store(&node_state, -1);
             }
         } else {
-            fprintf(stderr, "[bridge] Template fetch failed (HTTP %d)\n", status);
+            atomic_store(&node_state, -1);
+            bridge_log(stderr, "[bridge] Template fetch failed (HTTP %d)\n", status);
         }
 
         double tnow = now_mono();
-        if (tnow - last_stats >= 15.0) {
+        if (!tui && tnow - last_stats >= 15.0) {
             BridgeJob cur = {0};
             get_latest_job(&cur);
             int active_clients = 0;
@@ -808,7 +839,7 @@ static void *poller_thread(void *arg) {
             pthread_mutex_unlock(&g_clients_lock);
             double elapsed = tnow - g_start_time;
             double mhs = (elapsed > 1.0) ? ((double)atomic_load(&g_work_sum) / (elapsed * 1e6)) : 0.0;
-            printf("[status] height=%llu clients=%d shares=%llu/%llu/%llu (ok/stale/rej) blocks=%llu est=%.2f MH/s\n",
+            bridge_log(stdout, "[status] height=%llu clients=%d shares=%llu/%llu/%llu (ok/stale/rej) blocks=%llu est=%.2f MH/s\n",
                    (unsigned long long)cur.height,
                    active_clients,
                    (unsigned long long)atomic_load(&g_shares_accepted),
@@ -839,63 +870,20 @@ static void *poller_thread(void *arg) {
     return NULL;
 }
 
-static void usage(const char *prog) {
-    printf("Usage: %s [options]\n"
-           "  --node <host:port>     qubiqoind API address (default: 192.168.1.11:40334)\n"
-           "  --address <qbq1...>    payout address (default: %s)\n"
-           "  --listen <ip:port>     Stratum bind address (default: 0.0.0.0:3333)\n"
-           "  --poll-ms <ms>         fallback template poll interval (default: 4000)\n"
-           "  --devnet               use DEVNET KryptoHash parameters\n",
-           prog, g_wallet_addr);
-}
-
 int main(int argc, char **argv) {
-    g_pow_params = KH_PARAMS_STANDARD;
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--node") == 0 && i + 1 < argc) {
-            const char *v = argv[++i];
-            const char *colon = strchr(v, ':');
-            if (colon) {
-                size_t hl = (size_t)(colon - v);
-                if (hl < sizeof(g_node_host)) {
-                    memcpy(g_node_host, v, hl);
-                    g_node_host[hl] = '\0';
-                }
-                snprintf(g_node_port, sizeof(g_node_port), "%s", colon + 1);
-            } else {
-                snprintf(g_node_host, sizeof(g_node_host), "%s", v);
-            }
-        } else if (strcmp(argv[i], "--address") == 0 && i + 1 < argc) {
-            snprintf(g_wallet_addr, sizeof(g_wallet_addr), "%s", argv[++i]);
-        } else if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) {
-            const char *v = argv[++i];
-            const char *colon = strchr(v, ':');
-            if (colon) {
-                size_t il = (size_t)(colon - v);
-                if (il < sizeof(g_listen_ip)) {
-                    memcpy(g_listen_ip, v, il);
-                    g_listen_ip[il] = '\0';
-                }
-                g_listen_port = atoi(colon + 1);
-            } else {
-                g_listen_port = atoi(v);
-            }
-        } else if (strcmp(argv[i], "--poll-ms") == 0 && i + 1 < argc) {
-            g_poll_ms = atoi(argv[++i]);
-        } else if (strcmp(argv[i], "--devnet") == 0) {
-            g_pow_params = KH_PARAMS_DEVNET;
-        } else {
-            usage(argv[0]);
-            return 2;
-        }
-    }
+    if (!options(argc, argv)) return 2;
 
     if (!qbq_address_decode(g_wallet_addr, &g_network, g_wallet_commitment)) {
-        fprintf(stderr, "Invalid QUBIQOIN address: %s\n", g_wallet_addr);
+        fprintf(stderr, "Set a valid QBQ payout address in %s or with --address\n", config_path);
         return 1;
     }
     qbq_network_genesis(g_network, g_genesis_hash);
+    if (!strcmp(g_node_host, "192.168.1.11"))
+        fprintf(stderr, "%s\n", NODE_WARNING);
+    if (!strcasecmp(g_wallet_addr, DEFAULT_ADDRESS))
+        fprintf(stderr, "%s\n", PAYOUT_WARNING);
 
+    signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);
     g_start_time = now_mono();
@@ -925,11 +913,28 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    start_terminal();
     pthread_t th_poll, th_ws;
     pthread_create(&th_poll, NULL, poller_thread, NULL);
     pthread_create(&th_ws, NULL, ws_watcher_thread, NULL);
 
+    double refresh = 0;
     while (!g_stop) {
+        if (tui && now_mono() >= refresh) {
+            draw();
+            refresh = now_mono() + 1;
+        }
+        struct pollfd fds[] = {{lfd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0}};
+        int ready = poll(fds, tui ? 2 : 1, 250);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (fds[1].revents) {
+            terminal_input();
+            refresh = 0;
+        }
+        if (!(fds[0].revents & POLLIN) || g_stop) continue;
         struct sockaddr_in peer_sa;
         socklen_t plen = sizeof(peer_sa);
         int cfd = accept(lfd, (struct sockaddr *)&peer_sa, &plen);
@@ -959,14 +964,20 @@ int main(int argc, char **argv) {
             snprintf(c->peer, sizeof(c->peer), "%s:%u", ipstr, ntohs(peer_sa.sin_port));
 
             pthread_t cth;
-            pthread_create(&cth, NULL, client_thread, c);
-            pthread_detach(cth);
+            if (pthread_create(&cth, NULL, client_thread, c) == 0) {
+                pthread_detach(cth);
+            } else {
+                c->active = false;
+                pthread_mutex_destroy(&c->send_lock);
+                close(cfd);
+            }
         } else {
             close(cfd);
         }
         pthread_mutex_unlock(&g_clients_lock);
     }
 
+    g_stop = 1;
     close(lfd);
     wake_poller();
     pthread_join(th_poll, NULL);
