@@ -477,9 +477,22 @@ static void handle_stratum_line(StratumClient *c, const char *line, size_t len) 
         pthread_mutex_lock(&g_clients_lock);
         const char *p_vs = NULL; size_t p_vl = 0;
         const char *e0 = NULL; size_t e0l = 0;
+        c->worker[0] = '\0';
         if (jm_find_key(line, len, "params", &p_vs, &p_vl) &&
-            jm_array_get(p_vs, p_vl, 0, &e0, &e0l)) {
-            jm_elem_str(e0, e0l, c->worker, sizeof(c->worker));
+            jm_array_get(p_vs, p_vl, 0, &e0, &e0l) &&
+            e0l >= 2 && e0[0] == '"' && e0[e0l - 1] == '"') {
+            /* A QBQ address alone is longer than the worker display buffer. */
+            const char *name = e0 + 1;
+            const char *end = e0 + e0l - 1;
+            if (end - name >= 4 && !strncasecmp(name, "qbq1", 4)) {
+                const char *dot = memchr(name, '.', end - name);
+                name = dot ? dot + 1 : end;
+            }
+            size_t n = (size_t)(end - name);
+            if (n >= sizeof(c->worker)) n = sizeof(c->worker) - 1;
+            memcpy(c->worker, name, n);
+            c->worker[n] = '\0';
+            printable(c->worker);
         }
         if (!c->worker[0]) snprintf(c->worker, sizeof(c->worker), "worker");
         if (!c->authorized) c->since = now_mono();
