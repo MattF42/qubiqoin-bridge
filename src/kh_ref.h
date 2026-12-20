@@ -32,6 +32,7 @@ KhDivParams kh_make_div_params(uint32_t pairs);
 
 /* SHA3-256 domain-separated helpers (consensus-v1.md 1.1) */
 void kh_sha3_256(const uint8_t *data, size_t len, uint8_t out[32]);
+void kh_tagged(const char *tag, const uint8_t *data, size_t len, uint8_t out[32]);
 void kh_tagged_parts(const char *tag, const uint8_t *const *parts, const size_t *lens, size_t nparts, uint8_t out[32]);
 void kh_epoch_seed(const uint8_t chain_seed[32], uint64_t epoch, uint8_t out[32]);
 

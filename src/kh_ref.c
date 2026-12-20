@@ -149,6 +149,19 @@ void kh_sha3_256(const uint8_t *data, size_t len, uint8_t out[32]) {
     sha3_final(&ctx, out);
 }
 
+void kh_tagged(const char *tag, const uint8_t *data, size_t len, uint8_t out[32]) {
+    Sha3Ctx ctx;
+    sha3_init(&ctx);
+    size_t tlen = strlen(tag);
+    uint8_t tlen_le[2] = { (uint8_t)(tlen & 0xffu), (uint8_t)((tlen >> 8) & 0xffu) };
+    sha3_update(&ctx, tlen_le, 2u);
+    sha3_update(&ctx, (const uint8_t *)tag, tlen);
+    if (len > 0u) {
+        sha3_update(&ctx, data, len);
+    }
+    sha3_final(&ctx, out);
+}
+
 void kh_tagged_parts(const char *tag, const uint8_t *const *parts, const size_t *lens, size_t nparts, uint8_t out[32]) {
     Sha3Ctx ctx;
     sha3_init(&ctx);

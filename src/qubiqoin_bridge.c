@@ -342,10 +342,8 @@ static bool verify_and_build_job(const char *json, size_t len, BridgeJob *out) {
     }
 
     /* pow_hash = H("Qubiqoin/header/pow", header[0..292]) */
-    const uint8_t *parts[1] = { hdr_bytes };
-    const size_t lens[1] = { 292u };
     uint8_t pow_hash[32];
-    kh_tagged_parts("Qubiqoin/header/pow", parts, lens, 1u, pow_hash);
+    kh_tagged("Qubiqoin/header/pow", hdr_bytes, 292u, pow_hash);
 
     out->node_job_id = node_job_id;
     out->height = height;
@@ -590,6 +588,7 @@ static void handle_stratum_line(StratumClient *c, const char *line, size_t len) 
         } else {
             char reason[256] = "rejected";
             jm_get_str(resp, strlen(resp), "reason", reason, sizeof(reason));
+            fprintf(stderr, "[node] Submit rejected (HTTP %d): %s\n", status, resp);
             if (status == 404 || status == 409 || strstr(reason, "stale") != NULL) {
                 atomic_fetch_add(&g_shares_stale, 1);
                 snprintf(reply, sizeof(reply),
