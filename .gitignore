@@ -1,0 +1,5 @@
+qubiqoin-bridge
+test_bridge
+*.o
+*.d
+.DS_Store
