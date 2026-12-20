@@ -1,0 +1,7 @@
+# Change 192.168.1.11 to your qubiqoind node's IP (127.0.0.1 if local).
+node: 192.168.1.11:40334
+# WARNING: Change this payout address to your own before mining.
+address: qbq1q0lf6dn3yfn6grwvygf28cfv9a8evf2uzr4sj7fedtd9nrz4qgaes2t5uu7
+listen: 0.0.0.0:3333
+poll_ms: 4000
+devnet: false
